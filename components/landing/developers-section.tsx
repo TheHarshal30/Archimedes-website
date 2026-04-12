@@ -219,10 +219,10 @@ export function DevelopersSection() {
             {/* CTA */}
             <div className="mt-6">
               <a
-                href="/analyze"
+                href="/checkout?intent=subscribe&source=developers"
                 className="inline-flex items-center gap-2 text-sm font-medium text-foreground hover:underline underline-offset-4"
               >
-                Try it now →
+                Join the launch flow →
               </a>
             </div>
           </div>

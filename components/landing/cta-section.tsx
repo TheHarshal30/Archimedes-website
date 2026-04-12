@@ -67,8 +67,8 @@ export function CtaSection() {
                     className="bg-foreground hover:bg-foreground/90 text-background px-8 h-14 text-base rounded-full group"
                     asChild
                   >
-                    <Link href="/analyze">
-                      Start Analyzing
+                    <Link href="/checkout?intent=subscribe&source=cta">
+                      Subscribe for Rs 100/mo
                       <ArrowRight className="w-4 h-4 ml-2 transition-transform group-hover:translate-x-1" />
                     </Link>
                   </Button>
@@ -76,14 +76,16 @@ export function CtaSection() {
                     size="lg"
                     variant="outline"
                     className="h-14 px-8 text-base rounded-full border-foreground/20 hover:bg-foreground/5"
-                    onClick={() => window.open('https://openrouter.ai/keys', '_blank')}
+                    asChild
                   >
-                    Get OpenRouter Key
+                    <Link href="/checkout?intent=feedback&source=cta-feedback">
+                      Not ready to pay?
+                    </Link>
                   </Button>
                 </div>
 
                 <p className="text-sm text-muted-foreground mt-8 font-mono">
-                  Free to use via OpenRouter
+                  No free tier. Full access launches at Rs 100 per month.
                 </p>
               </div>
 

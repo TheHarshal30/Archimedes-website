@@ -7,14 +7,14 @@ const footerLinks = {
   Product: [
     { name: "Features", href: "#features" },
     { name: "How it works", href: "#how-it-works" },
-    { name: "Try it now", href: "/analyze" },
+    { name: "Pricing", href: "#pricing" },
     { name: "Tech Stack", href: "#integrations" },
   ],
   Resources: [
     { name: "Python", href: "https://www.python.org/" },
     { name: "OpenRouter", href: "https://openrouter.ai" },
     { name: "Llama 3.3 70B", href: "https://openrouter.ai/meta-llama/llama-3.3-70b-instruct:free" },
-    { name: "Get API Key", href: "https://openrouter.ai/keys" },
+    { name: "Launch Checkout", href: "/checkout?intent=subscribe&source=footer" },
   ],
   Company: [
     { name: "About", href: "#" },

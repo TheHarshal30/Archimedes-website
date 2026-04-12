@@ -8,7 +8,7 @@ import { Menu, X } from "lucide-react";
 const navLinks = [
   { name: "Features", href: "#features" },
   { name: "How it works", href: "#how-it-works" },
-  { name: "Try it", href: "/analyze" },
+  { name: "Pricing", href: "#pricing" },
 ];
 
 export function Navigation() {
@@ -64,10 +64,18 @@ export function Navigation() {
           <div className="hidden md:flex items-center gap-4">
             <Button
               size="sm"
+              variant="outline"
+              className={`rounded-full border-foreground/20 transition-all duration-500 hover:bg-foreground/5 ${isScrolled ? "px-4 h-8 text-xs" : "px-6"}`}
+              asChild
+            >
+              <Link href="/analyze?demo=1">Demo</Link>
+            </Button>
+            <Button
+              size="sm"
               className={`bg-foreground hover:bg-foreground/90 text-background rounded-full transition-all duration-500 ${isScrolled ? "px-4 h-8 text-xs" : "px-6"}`}
               asChild
             >
-              <Link href="/analyze">Run Analysis</Link>
+              <Link href="/checkout?intent=subscribe&source=navigation">Subscribe</Link>
             </Button>
           </div>
 
@@ -122,11 +130,19 @@ export function Navigation() {
             style={{ transitionDelay: isMobileMenuOpen ? "300ms" : "0ms" }}
           >
             <Button
+              variant="outline"
+              className="w-full rounded-full h-14 text-base border-foreground/20"
+              onClick={() => { setIsMobileMenuOpen(false); }}
+              asChild
+            >
+              <Link href="/analyze?demo=1">Demo</Link>
+            </Button>
+            <Button
               className="w-full bg-foreground text-background rounded-full h-14 text-base"
               onClick={() => { setIsMobileMenuOpen(false); }}
               asChild
             >
-              <Link href="/analyze">Run Analysis</Link>
+              <Link href="/checkout?intent=subscribe&source=mobile-navigation">Subscribe</Link>
             </Button>
           </div>
         </div>

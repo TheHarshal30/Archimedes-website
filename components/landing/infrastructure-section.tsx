@@ -54,7 +54,7 @@ export function InfrastructureSection() {
               Advanced AI Intelligence.
             </h2>
             <p className="text-xl text-muted-foreground leading-relaxed mb-12">
-              Search across millions of papers in diverse categories, scored by our AI engine — completely free to use.
+              Search across millions of papers in diverse categories, scored by our AI engine, and packaged into a paid launch workflow for serious research teams.
             </p>
 
             {/* Stats */}
@@ -68,8 +68,8 @@ export function InfrastructureSection() {
                 <div className="text-sm text-muted-foreground">Categories supported</div>
               </div>
               <div>
-                <div className="text-4xl lg:text-5xl font-display mb-2">Free</div>
-                <div className="text-sm text-muted-foreground">via OpenRouter</div>
+                <div className="text-4xl lg:text-5xl font-display mb-2">Rs 100</div>
+                <div className="text-sm text-muted-foreground">monthly launch plan</div>
               </div>
             </div>
           </div>

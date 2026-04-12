@@ -6,6 +6,7 @@ import { InfrastructureSection } from "@/components/landing/infrastructure-secti
 import { MetricsSection } from "@/components/landing/metrics-section";
 import { IntegrationsSection } from "@/components/landing/integrations-section";
 import { DevelopersSection } from "@/components/landing/developers-section";
+import { PricingSection } from "@/components/landing/pricing-section";
 import { CtaSection } from "@/components/landing/cta-section";
 import { FooterSection } from "@/components/landing/footer-section";
 
@@ -16,6 +17,7 @@ export default function Home() {
       <HeroSection />
       <FeaturesSection />
       <HowItWorksSection />
+      <PricingSection />
       <InfrastructureSection />
       <MetricsSection />
       <IntegrationsSection />
@@ -25,4 +27,3 @@ export default function Home() {
     </main>
   );
 }
-

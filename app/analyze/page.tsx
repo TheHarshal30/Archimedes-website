@@ -1,14 +1,21 @@
 "use client";
 
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { AnalyzeGate } from "@/components/paywall/analyze-gate";
+import { BYOK_STORAGE_KEY, StoredByokConfig } from "@/lib/byok";
 import {
-    ArrowLeft, Upload, X, Search, ChevronDown, ChevronUp,
-    Download, RotateCcw, ExternalLink, Lightbulb, BookOpen,
-    FlaskConical, Target, ArrowRight
+    ArrowLeft,
+    ChevronDown,
+    ChevronUp,
+    Download,
+    ExternalLink,
+    RotateCcw,
+    Search,
+    Upload,
+    X,
 } from "lucide-react";
-
-// ─── Types ───────────────────────────────────────────────────────────────────
 
 interface Paper {
     paper_id: string;
@@ -16,343 +23,432 @@ interface Paper {
     authors: string[];
     abstract: string;
     published?: string;
-    relevance_score: number;
-    relevance_explanation: string;
-    paper_summary: string;
-    key_concepts: string[];
-    methodologies: string[];
-    data_sources: string[];
-    potential_gaps: string[];
-    recommendations: string[];
-    relevance_level: string;
+    source: "arxiv" | "openalex";
+    citation_count?: number;
+    source_label?: string;
+    relevance_to_question: number;
+    key_entities: {
+        input_modality: string;
+        output_modality: string;
+        representation_used: string;
+        model_type: string;
+        learning_paradigm: string;
+    };
+    technical_details: {
+        architecture: string;
+        loss_functions: string;
+        data_representation: string;
+    };
+    method_summary: string;
+    evidence: string;
+    limitations: string;
+    answer_snippet: string;
+    confidence: number;
+    not_relevant_reason: string;
+    relevance_level: "high" | "medium" | "low";
     error?: string;
 }
 
-interface FinalSuggestions {
-    top_recommendations: string[];
-    research_gaps_to_explore: string[];
-    methodologies_to_adopt: string[];
-    papers_to_read_first: { id: string; title: string; score: number }[];
+interface AggregationBucket {
+    name: string;
+    count: number;
+    papers: string[];
+}
+
+interface AggregatedInsights {
+    representations: AggregationBucket[];
+    model_types: AggregationBucket[];
+    modality_mappings: AggregationBucket[];
+    dominant_patterns: string[];
+    long_tail_methods: string[];
+    total_relevant: number;
+}
+
+interface AnswerRepresentation {
+    name: string;
+    description: string;
+    paper_count: number;
+    dominance_score: number;
+}
+
+interface SynthesizedAnswer {
+    direct_answer: string;
+    key_representations: AnswerRepresentation[];
+    methodological_patterns: string;
+    technical_breakdown: string;
+    emerging_trends: string;
+    research_gaps: string;
+    confidence: number;
 }
 
 interface AnalysisResults {
     search_keywords: string[];
+    research_question: string;
     current_research_file: string;
     total_papers: number;
     successful_analyses: number;
+    relevant_papers: number;
     analysis_date: string;
     high_relevance_papers: Paper[];
     medium_relevance_papers: Paper[];
     low_relevance_papers: Paper[];
     failed_analyses: Paper[];
     summary_insights: string[];
-    final_suggestions?: FinalSuggestions;
+    aggregation: AggregatedInsights;
+    answer: SynthesizedAnswer;
+    observability: {
+        relevance_distribution: {
+            high: number;
+            medium: number;
+            low: number;
+        };
+        extraction_failures: number;
+        json_parse_errors: number;
+        answer_confidence: number;
+    };
 }
 
 type AppState = "form" | "progress" | "results";
 type FilterLevel = "all" | "high" | "medium" | "low";
+type SourceFilter = "all" | "arxiv" | "openalex";
+type SearchSource = "arxiv" | "openalex";
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+function isQuotaErrorMessage(message?: string | null) {
+    const normalized = message?.toLowerCase() ?? "";
+    return (
+        normalized.includes("402") ||
+        normalized.includes("429") ||
+        normalized.includes("exhausted") ||
+        normalized.includes("insufficient balance") ||
+        normalized.includes("quota")
+    );
+}
+
+function formatAnalysisError(message?: string) {
+    if (!message) return null;
+    return message.replace(/^OpenRouter AI analysis failed:\s*/i, "").trim() || message;
+}
+
+function humanize(value: string) {
+    if (!value || value === "unknown") return "Unknown";
+    return value;
+}
+
+function escapeHtml(value: string) {
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+function formatDateLabel(value?: string) {
+    if (!value) return "Unknown date";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return new Intl.DateTimeFormat("en-IN", {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+    }).format(date);
+}
 
 function ScoreBadge({ score }: { score: number }) {
     const color =
         score >= 70
-            ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/30"
+            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
             : score >= 40
-                ? "bg-amber-500/20 text-amber-400 border-amber-500/30"
-                : "bg-red-500/20 text-red-400 border-red-500/30";
+                ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                : "bg-zinc-700/30 text-zinc-400 border-zinc-700";
+
     return (
-        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-mono border ${color}`}>
+        <span className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-mono ${color}`}>
             {score}/100
         </span>
     );
 }
 
-function LevelBadge({ level }: { level: string }) {
-    const config: Record<string, string> = {
-        high: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
-        medium: "bg-amber-500/15 text-amber-400 border-amber-500/30",
-        low: "bg-zinc-700/40 text-zinc-500 border-zinc-700",
-    };
+function SourceBadge({ source }: { source: "arxiv" | "openalex" }) {
     return (
-        <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-mono border capitalize ${config[level] ?? "bg-zinc-700 text-zinc-400 border-zinc-600"}`}>
-            {level}
+        <span className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-mono uppercase tracking-[0.16em] ${
+            source === "openalex"
+                ? "border-blue-800/50 bg-blue-950/30 text-blue-200"
+                : "border-zinc-700 bg-zinc-900 text-zinc-300"
+        }`}>
+            {source === "openalex" ? "OpenAlex" : "arXiv"}
         </span>
     );
 }
 
-function Tag({ children, color = "zinc" }: { children: React.ReactNode; color?: string }) {
-    const colors: Record<string, string> = {
-        zinc: "bg-zinc-800 text-zinc-300 border-zinc-700",
-        blue: "bg-blue-950/50 text-blue-300 border-blue-800/40",
-        purple: "bg-purple-950/50 text-purple-300 border-purple-800/40",
-        emerald: "bg-emerald-950/50 text-emerald-300 border-emerald-800/40",
+function Tag({ children, tone = "zinc" }: { children: React.ReactNode; tone?: "zinc" | "emerald" | "blue" | "amber" }) {
+    const classes = {
+        zinc: "border-zinc-700 bg-zinc-900 text-zinc-300",
+        emerald: "border-emerald-800/40 bg-emerald-950/20 text-emerald-300",
+        blue: "border-blue-800/40 bg-blue-950/20 text-blue-300",
+        amber: "border-amber-800/40 bg-amber-950/20 text-amber-300",
     };
+
+    return <span className={`rounded-full border px-2 py-1 text-xs ${classes[tone]}`}>{children}</span>;
+}
+
+function SectionCard({
+    title,
+    eyebrow,
+    children,
+}: {
+    title: string;
+    eyebrow?: string;
+    children: React.ReactNode;
+}) {
     return (
-        <span className={`text-xs px-2 py-0.5 rounded border ${colors[color]}`}>
+        <section className="rounded-2xl border border-zinc-800 bg-zinc-950/40 p-5">
+            {eyebrow && <p className="mb-2 text-[11px] font-mono uppercase tracking-[0.18em] text-zinc-500">{eyebrow}</p>}
+            <h3 className="mb-3 text-lg font-semibold text-zinc-100">{title}</h3>
             {children}
-        </span>
+        </section>
     );
 }
 
-// ─── PaperCard ────────────────────────────────────────────────────────────────
+function BucketList({ buckets }: { buckets: AggregationBucket[] }) {
+    if (!buckets.length) {
+        return <p className="text-sm text-zinc-500">No stable pattern was extracted for this category.</p>;
+    }
+
+    return (
+        <div className="space-y-3">
+            {buckets.slice(0, 6).map((bucket) => (
+                <div key={bucket.name} className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                        <p className="text-sm font-medium text-zinc-200">{humanize(bucket.name)}</p>
+                        <span className="text-xs font-mono text-zinc-500">{bucket.count} paper{bucket.count === 1 ? "" : "s"}</span>
+                    </div>
+                    {bucket.papers.length > 0 && (
+                        <p className="mt-2 text-xs text-zinc-500">Paper IDs: {bucket.papers.join(", ")}</p>
+                    )}
+                </div>
+            ))}
+        </div>
+    );
+}
+
+function DirectAnswerPanel({ answer }: { answer: SynthesizedAnswer }) {
+    return (
+        <section className="mb-8 overflow-hidden rounded-3xl border border-emerald-500/20 bg-[radial-gradient(circle_at_top_left,_rgba(16,185,129,0.18),_transparent_35%),linear-gradient(135deg,rgba(9,9,11,0.98),rgba(24,24,27,0.95))]">
+            <div className="border-b border-emerald-500/20 px-6 py-5 md:px-8">
+                <p className="mb-2 text-xs font-mono uppercase tracking-[0.22em] text-emerald-400">Direct Answer</p>
+                <h2 className="text-2xl font-semibold text-zinc-50">Query-aware synthesis across the relevant papers</h2>
+                <p className="mt-3 max-w-4xl text-[15px] leading-7 text-zinc-200">{answer.direct_answer}</p>
+                <p className="mt-3 text-xs font-mono uppercase tracking-[0.18em] text-emerald-500">
+                    Confidence {answer.confidence.toFixed(2)}
+                </p>
+            </div>
+
+            <div className="grid gap-5 p-6 md:grid-cols-2 md:p-8">
+                <SectionCard title="Methodological Patterns" eyebrow="Across Papers">
+                    <p className="text-[15px] leading-7 text-zinc-300">{answer.methodological_patterns || "No clear methodological pattern emerged from the relevant set."}</p>
+                </SectionCard>
+
+                <SectionCard title="Technical Breakdown" eyebrow="Representations and Architectures">
+                    <p className="text-[15px] leading-7 text-zinc-300">{answer.technical_breakdown || "Technical evidence was too sparse to produce a detailed breakdown."}</p>
+                </SectionCard>
+
+                <SectionCard title="Emerging Trends" eyebrow="Signals">
+                    <p className="text-[15px] leading-7 text-zinc-300">{answer.emerging_trends || "No clear emerging trend was extracted beyond the dominant methods."}</p>
+                </SectionCard>
+
+                <SectionCard title="Research Gaps" eyebrow="Open Problems">
+                    <p className="text-[15px] leading-7 text-zinc-300">{answer.research_gaps || "The current corpus did not expose a strong shared gap."}</p>
+                </SectionCard>
+            </div>
+
+            {answer.key_representations.length > 0 && (
+                <div className="border-t border-zinc-800 px-6 py-6 md:px-8">
+                    <p className="mb-4 text-xs font-mono uppercase tracking-[0.18em] text-zinc-500">Key Representations</p>
+                    <div className="grid gap-3 md:grid-cols-3">
+                        {answer.key_representations.map((item) => (
+                            <div key={item.name} className="rounded-2xl border border-zinc-800 bg-zinc-950/50 p-4">
+                                <div className="flex items-center justify-between gap-3">
+                                    <h3 className="text-sm font-semibold text-zinc-100">{humanize(item.name)}</h3>
+                                    <span className="text-xs font-mono text-emerald-400">{(item.dominance_score * 100).toFixed(0)}%</span>
+                                </div>
+                                <p className="mt-2 text-sm leading-6 text-zinc-400">{item.description}</p>
+                                <p className="mt-3 text-xs font-mono text-zinc-500">{item.paper_count} relevant paper{item.paper_count === 1 ? "" : "s"}</p>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+        </section>
+    );
+}
+
+function AggregationPanel({ aggregation, insights }: { aggregation: AggregatedInsights; insights: string[] }) {
+    return (
+        <div className="mb-8 grid gap-6 lg:grid-cols-[0.9fr_1.1fr]">
+            <SectionCard title="Run Diagnostics" eyebrow="Observability">
+                <div className="space-y-3">
+                    {insights.map((insight, index) => (
+                        <p key={index} className="flex items-start gap-3 text-sm leading-6 text-zinc-300">
+                            <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                            {insight}
+                        </p>
+                    ))}
+                </div>
+            </SectionCard>
+
+            <div className="grid gap-6 md:grid-cols-3">
+                <SectionCard title="Representations" eyebrow="Grouped">
+                    <BucketList buckets={aggregation.representations} />
+                </SectionCard>
+                <SectionCard title="Model Types" eyebrow="Grouped">
+                    <BucketList buckets={aggregation.model_types} />
+                </SectionCard>
+                <SectionCard title="Modality Mappings" eyebrow="Grouped">
+                    <BucketList buckets={aggregation.modality_mappings} />
+                </SectionCard>
+            </div>
+
+            <SectionCard title="Dominant Patterns" eyebrow="Summary">
+                <div className="space-y-3">
+                    {(aggregation.dominant_patterns.length ? aggregation.dominant_patterns : ["No dominant pattern could be extracted."]).map((item, index) => (
+                        <p key={index} className="text-sm leading-6 text-zinc-300">{item}</p>
+                    ))}
+                </div>
+            </SectionCard>
+
+            <SectionCard title="Long-tail Methods" eyebrow="Rare Signals">
+                <div className="flex flex-wrap gap-2">
+                    {(aggregation.long_tail_methods.length ? aggregation.long_tail_methods : ["No long-tail methods detected"]).map((item) => (
+                        <Tag key={item} tone="amber">{humanize(item)}</Tag>
+                    ))}
+                </div>
+            </SectionCard>
+        </div>
+    );
+}
 
 function PaperCard({ paper }: { paper: Paper }) {
     const [open, setOpen] = useState(false);
-    const arxivUrl = `https://arxiv.org/abs/${paper.paper_id}`;
+    const paperUrl = paper.source === "openalex" ? `https://openalex.org/${paper.paper_id}` : `https://arxiv.org/abs/${paper.paper_id}`;
 
     return (
-        <div className="border border-zinc-800 rounded-xl overflow-hidden hover:border-zinc-700 transition-colors duration-200 bg-zinc-900/30">
-            {/* Header row */}
+        <article className="overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/30">
             <button
-                onClick={() => setOpen((o) => !o)}
-                className="w-full text-left px-5 py-4 flex items-start justify-between gap-4 hover:bg-zinc-800/20 transition-colors"
+                type="button"
+                onClick={() => setOpen((value) => !value)}
+                className="w-full px-5 py-5 text-left transition-colors hover:bg-zinc-800/20 md:px-6"
             >
-                <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 mb-1.5 flex-wrap">
-                        <ScoreBadge score={paper.relevance_score} />
-                        <LevelBadge level={paper.relevance_level} />
-                        {paper.published && (
-                            <span className="text-xs text-zinc-600 font-mono">{paper.published}</span>
-                        )}
-                        {paper.error && (
-                            <span className="text-xs text-red-400 font-mono">analysis failed</span>
-                        )}
+                <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                        <div className="mb-2 flex flex-wrap items-center gap-2">
+                            <ScoreBadge score={paper.relevance_to_question} />
+                            <SourceBadge source={paper.source} />
+                            <Tag tone={paper.relevance_to_question >= 70 ? "emerald" : paper.relevance_to_question >= 40 ? "amber" : "zinc"}>
+                                {paper.relevance_level}
+                            </Tag>
+                            <Tag tone="blue">confidence {paper.confidence.toFixed(2)}</Tag>
+                            {paper.published && <Tag>{paper.published}</Tag>}
+                            {paper.error && <Tag tone="amber">analysis failed</Tag>}
+                        </div>
+                        <h3 className="text-lg font-medium leading-snug text-zinc-100">{paper.title || paper.paper_id}</h3>
+                        <p className="mt-2 text-sm text-zinc-500">
+                            {paper.authors.slice(0, 4).join(", ")}
+                            {paper.authors.length > 4 ? " et al." : ""}
+                        </p>
+                        <p className="mt-4 text-sm leading-6 text-zinc-300">
+                            {paper.answer_snippet !== "unknown" ? paper.answer_snippet : paper.not_relevant_reason || "No query-specific snippet was extracted for this paper."}
+                        </p>
                     </div>
-                    <h3 className="text-zinc-100 font-medium leading-snug">{paper.title || paper.paper_id}</h3>
-                    <p className="text-zinc-500 text-sm mt-1">
-                        {paper.authors?.slice(0, 3).join(", ")}
-                        {paper.authors?.length > 3 ? " et al." : ""}
-                    </p>
-                </div>
-                <div className="shrink-0 text-zinc-600 mt-1">
-                    {open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                    <div className="mt-1 shrink-0 text-zinc-600">
+                        {open ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                    </div>
                 </div>
             </button>
 
             {open && (
-                <div className="px-5 pb-5 border-t border-zinc-800/60 space-y-5 pt-4">
-
-                    {/* AI Summary */}
-                    {paper.paper_summary && (
-                        <div>
-                            <p className="text-xs font-mono text-zinc-500 mb-1.5 uppercase tracking-wider">
-                                📄 Summary
-                            </p>
-                            <p className="text-zinc-300 text-sm leading-relaxed">{paper.paper_summary}</p>
-                        </div>
-                    )}
-
-                    {/* Relevance Explanation */}
-                    {paper.relevance_explanation && (
-                        <div className="bg-zinc-800/40 border border-zinc-700/50 rounded-lg p-3">
-                            <p className="text-xs font-mono text-emerald-500 mb-1.5 uppercase tracking-wider">
-                                🔗 Relevance to your work
-                            </p>
-                            <p className="text-zinc-300 text-sm leading-relaxed">{paper.relevance_explanation}</p>
-                        </div>
-                    )}
-
-                    {/* No AI analysis available — show abstract fallback */}
-                    {!paper.paper_summary && !paper.relevance_explanation && paper.abstract && (
-                        <div>
-                            <p className="text-xs font-mono text-zinc-500 mb-1.5 uppercase tracking-wider">Abstract</p>
-                            <p className="text-zinc-400 text-sm leading-relaxed line-clamp-4">{paper.abstract}</p>
-                        </div>
-                    )}
-
-                    <div className="grid md:grid-cols-2 gap-5">
-                        {/* Key Concepts */}
-                        {paper.key_concepts?.length > 0 && (
-                            <div>
-                                <p className="text-xs font-mono text-zinc-500 mb-2 uppercase tracking-wider">Key Concepts</p>
-                                <div className="flex flex-wrap gap-1.5">
-                                    {paper.key_concepts.slice(0, 8).map((c, i) => <Tag key={i}>{c}</Tag>)}
-                                </div>
+                <div className="border-t border-zinc-800 px-5 pb-6 pt-5 md:px-6">
+                    <div className="grid gap-4 md:grid-cols-2">
+                        <SectionCard title="Method Summary" eyebrow="Query Conditioned">
+                            <p className="text-sm leading-6 text-zinc-300">{humanize(paper.method_summary)}</p>
+                        </SectionCard>
+                        <SectionCard title="Evidence" eyebrow="Support">
+                            <p className="text-sm leading-6 text-zinc-300">{humanize(paper.evidence)}</p>
+                        </SectionCard>
+                        <SectionCard title="Key Entities" eyebrow="Structured">
+                            <div className="flex flex-wrap gap-2">
+                                <Tag tone="blue">{humanize(paper.key_entities.input_modality)} input</Tag>
+                                <Tag tone="blue">{humanize(paper.key_entities.output_modality)} output</Tag>
+                                <Tag tone="emerald">{humanize(paper.key_entities.representation_used)}</Tag>
+                                <Tag tone="emerald">{humanize(paper.key_entities.model_type)}</Tag>
+                                <Tag tone="amber">{humanize(paper.key_entities.learning_paradigm)}</Tag>
                             </div>
-                        )}
-
-                        {/* Methodologies */}
-                        {paper.methodologies?.length > 0 && (
-                            <div>
-                                <p className="text-xs font-mono text-zinc-500 mb-2 uppercase tracking-wider">Methodologies</p>
-                                <div className="flex flex-wrap gap-1.5">
-                                    {paper.methodologies.slice(0, 6).map((m, i) => <Tag key={i} color="blue">{m}</Tag>)}
-                                </div>
+                        </SectionCard>
+                        <SectionCard title="Technical Details" eyebrow="Implementation">
+                            <div className="space-y-3 text-sm leading-6 text-zinc-300">
+                                <p><span className="text-zinc-500">Architecture:</span> {humanize(paper.technical_details.architecture)}</p>
+                                <p><span className="text-zinc-500">Loss functions:</span> {humanize(paper.technical_details.loss_functions)}</p>
+                                <p><span className="text-zinc-500">Data representation:</span> {humanize(paper.technical_details.data_representation)}</p>
                             </div>
+                        </SectionCard>
+                    </div>
+
+                    <div className="mt-4 grid gap-4 md:grid-cols-2">
+                        <SectionCard title="Limitations" eyebrow="Caveats">
+                            <p className="text-sm leading-6 text-zinc-300">{humanize(paper.limitations)}</p>
+                        </SectionCard>
+                        {paper.error ? (
+                            <SectionCard title="Extraction Error" eyebrow="Failure">
+                                <p className="text-sm leading-6 text-amber-300">{formatAnalysisError(paper.error)}</p>
+                            </SectionCard>
+                        ) : (
+                            <SectionCard title="Relevance Call" eyebrow="Filter Decision">
+                                <p className="text-sm leading-6 text-zinc-300">
+                                    {paper.relevance_to_question >= 40
+                                        ? "This paper was kept for synthesis because its extracted evidence aligned with the research question."
+                                        : humanize(paper.not_relevant_reason)}
+                                </p>
+                            </SectionCard>
                         )}
                     </div>
 
-                    {/* Potential Gaps */}
-                    {paper.potential_gaps?.length > 0 && (
-                        <div>
-                            <p className="text-xs font-mono text-zinc-500 mb-2 uppercase tracking-wider">
-                                Gaps this paper addresses
-                            </p>
-                            <ul className="space-y-1">
-                                {paper.potential_gaps.slice(0, 3).map((g, i) => (
-                                    <li key={i} className="text-sm text-zinc-400 flex items-start gap-2">
-                                        <span className="text-amber-500 mt-0.5 shrink-0">◈</span>
-                                        {g}
-                                    </li>
-                                ))}
-                            </ul>
-                        </div>
-                    )}
-
-                    {/* Recommendations */}
-                    {paper.recommendations?.length > 0 && (
-                        <div>
-                            <p className="text-xs font-mono text-zinc-500 mb-2 uppercase tracking-wider">
-                                How to use in your research
-                            </p>
-                            <ul className="space-y-1.5">
-                                {paper.recommendations.slice(0, 3).map((r, i) => (
-                                    <li key={i} className="text-sm text-zinc-400 flex items-start gap-2">
-                                        <span className="text-emerald-500 mt-0.5 shrink-0">→</span>
-                                        {r}
-                                    </li>
-                                ))}
-                            </ul>
-                        </div>
-                    )}
-
-                    {/* arXiv link */}
-                    {paper.paper_id && (
+                    <div className="mt-5 flex items-center justify-between border-t border-zinc-800 pt-4">
+                        <p className="text-xs font-mono uppercase tracking-[0.2em] text-zinc-600">Source</p>
                         <a
-                            href={arxivUrl}
+                            href={paperUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs text-zinc-500 hover:text-zinc-300 transition-colors font-mono"
+                            className="inline-flex items-center gap-1.5 text-xs font-mono text-zinc-400 transition-colors hover:text-zinc-200"
                         >
-                            <ExternalLink className="w-3 h-3" />
-                            arxiv.org/abs/{paper.paper_id}
+                            <ExternalLink className="h-3 w-3" />
+                            {paper.source === "openalex" ? `${paper.source_label ?? "OpenAlex"} record` : `arxiv.org/abs/${paper.paper_id}`}
                         </a>
-                    )}
+                    </div>
                 </div>
             )}
-        </div>
+        </article>
     );
 }
-
-// ─── Final Suggestions Panel ──────────────────────────────────────────────────
-
-function FinalSuggestionsPanel({ data }: { data: FinalSuggestions }) {
-    if (
-        !data.top_recommendations.length &&
-        !data.research_gaps_to_explore.length &&
-        !data.methodologies_to_adopt.length &&
-        !data.papers_to_read_first.length
-    ) return null;
-
-    return (
-        <div className="mt-10 border border-emerald-500/20 rounded-2xl bg-emerald-950/10 overflow-hidden">
-            <div className="px-6 py-4 border-b border-emerald-500/20 flex items-center gap-2">
-                <Lightbulb className="w-4 h-4 text-emerald-400" />
-                <h2 className="font-semibold text-emerald-300">Final Suggestions</h2>
-                <span className="text-xs text-emerald-600 font-mono ml-1">synthesised from top papers</span>
-            </div>
-
-            <div className="p-6 grid md:grid-cols-2 gap-8">
-
-                {/* Papers to read first */}
-                {data.papers_to_read_first.length > 0 && (
-                    <div>
-                        <div className="flex items-center gap-2 mb-3">
-                            <BookOpen className="w-4 h-4 text-zinc-400" />
-                            <p className="text-sm font-medium text-zinc-300">Start with these papers</p>
-                        </div>
-                        <ol className="space-y-2">
-                            {data.papers_to_read_first.map((p, i) => (
-                                <li key={p.id} className="flex items-start gap-3">
-                                    <span className="font-mono text-xs text-zinc-600 mt-0.5 w-4 shrink-0">{i + 1}.</span>
-                                    <div className="min-w-0">
-                                        <a
-                                            href={`https://arxiv.org/abs/${p.id}`}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="text-sm text-zinc-300 hover:text-emerald-300 transition-colors line-clamp-2 flex items-start gap-1"
-                                        >
-                                            {p.title}
-                                            <ExternalLink className="w-3 h-3 mt-0.5 shrink-0" />
-                                        </a>
-                                        <span className="text-xs font-mono text-emerald-600">{p.score}/100</span>
-                                    </div>
-                                </li>
-                            ))}
-                        </ol>
-                    </div>
-                )}
-
-                {/* Top recommendations */}
-                {data.top_recommendations.length > 0 && (
-                    <div>
-                        <div className="flex items-center gap-2 mb-3">
-                            <Target className="w-4 h-4 text-zinc-400" />
-                            <p className="text-sm font-medium text-zinc-300">Action items</p>
-                        </div>
-                        <ul className="space-y-2">
-                            {data.top_recommendations.map((r, i) => (
-                                <li key={i} className="text-sm text-zinc-400 flex items-start gap-2">
-                                    <ArrowRight className="w-3.5 h-3.5 text-emerald-500 mt-0.5 shrink-0" />
-                                    {r}
-                                </li>
-                            ))}
-                        </ul>
-                    </div>
-                )}
-
-                {/* Research gaps */}
-                {data.research_gaps_to_explore.length > 0 && (
-                    <div>
-                        <div className="flex items-center gap-2 mb-3">
-                            <Search className="w-4 h-4 text-zinc-400" />
-                            <p className="text-sm font-medium text-zinc-300">Research gaps to explore</p>
-                        </div>
-                        <ul className="space-y-2">
-                            {data.research_gaps_to_explore.map((g, i) => (
-                                <li key={i} className="text-sm text-zinc-400 flex items-start gap-2">
-                                    <span className="text-amber-500 mt-0.5 shrink-0">◈</span>
-                                    {g}
-                                </li>
-                            ))}
-                        </ul>
-                    </div>
-                )}
-
-                {/* Methodologies to adopt */}
-                {data.methodologies_to_adopt.length > 0 && (
-                    <div>
-                        <div className="flex items-center gap-2 mb-3">
-                            <FlaskConical className="w-4 h-4 text-zinc-400" />
-                            <p className="text-sm font-medium text-zinc-300">Methodologies to adopt</p>
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                            {data.methodologies_to_adopt.map((m, i) => (
-                                <Tag key={i} color="purple">{m}</Tag>
-                            ))}
-                        </div>
-                    </div>
-                )}
-            </div>
-        </div>
-    );
-}
-
-// ─── Main Page ────────────────────────────────────────────────────────────────
 
 export default function AnalyzePage() {
+    const searchParams = useSearchParams();
+    const isDemoMode = searchParams.get("demo") === "1";
     const [appState, setAppState] = useState<AppState>("form");
     const [keywords, setKeywords] = useState("");
-    const [maxPapers, setMaxPapers] = useState(5);
+    const [researchQuestion, setResearchQuestion] = useState("");
+    const [maxPapers, setMaxPapers] = useState(10);
+    const [selectedSources, setSelectedSources] = useState<SearchSource[]>(["arxiv", "openalex"]);
     const [uploadedFile, setUploadedFile] = useState<File | null>(null);
     const [isDragging, setIsDragging] = useState(false);
     const [progressLog, setProgressLog] = useState<string[]>([]);
     const [results, setResults] = useState<AnalysisResults | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [filter, setFilter] = useState<FilterLevel>("all");
+    const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
     const [search, setSearch] = useState("");
     const [isApiExhausted, setIsApiExhausted] = useState(false);
+    const [customLlmConfig, setCustomLlmConfig] = useState<StoredByokConfig | null>(null);
+    const [isCheckingCustomKey, setIsCheckingCustomKey] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const logEndRef = useRef<HTMLDivElement>(null);
     const abortRef = useRef<AbortController | null>(null);
@@ -361,10 +457,60 @@ export default function AnalyzePage() {
         logEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }, [progressLog]);
 
+    useEffect(() => {
+        if (typeof window === "undefined") return;
+        try {
+            const stored = window.localStorage.getItem(BYOK_STORAGE_KEY);
+            if (!stored) return;
+            const parsed = JSON.parse(stored) as StoredByokConfig;
+            if (parsed?.apiKey && parsed?.baseUrl && parsed?.model) {
+                setCustomLlmConfig(parsed);
+            }
+        } catch {
+            window.localStorage.removeItem(BYOK_STORAGE_KEY);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (!customLlmConfig || isDemoMode) return;
+
+        let cancelled = false;
+        setIsCheckingCustomKey(true);
+
+        void fetch("/api/verify-llm-key", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+                apiKey: customLlmConfig.apiKey,
+                baseUrl: customLlmConfig.baseUrl,
+                model: customLlmConfig.model,
+            }),
+        })
+            .then(async (response) => {
+                if (response.ok || cancelled) return;
+                if (typeof window !== "undefined") {
+                    window.localStorage.removeItem(BYOK_STORAGE_KEY);
+                }
+                setCustomLlmConfig(null);
+            })
+            .catch(() => {
+                if (cancelled) return;
+            })
+            .finally(() => {
+                if (!cancelled) setIsCheckingCustomKey(false);
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [customLlmConfig, isDemoMode]);
+
     const handleFileChange = (file: File | null) => {
         if (!file) return;
         const allowed = [".pdf", ".docx", ".txt", ".md"];
-        const ext = "." + file.name.split(".").pop()?.toLowerCase();
+        const ext = `.${file.name.split(".").pop()?.toLowerCase()}`;
         if (!allowed.includes(ext)) {
             alert("Please upload a PDF, DOCX, TXT, or MD file.");
             return;
@@ -372,18 +518,20 @@ export default function AnalyzePage() {
         setUploadedFile(file);
     };
 
-    const handleDrop = useCallback(
-        (e: React.DragEvent) => {
-            e.preventDefault();
-            setIsDragging(false);
-            handleFileChange(e.dataTransfer.files[0] ?? null);
-        },
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-        []
-    );
+    const toggleSearchSource = (source: SearchSource) => {
+        setSelectedSources((prev) =>
+            prev.includes(source) ? prev.filter((item) => item !== source) : [...prev, source]
+        );
+    };
 
     const startAnalysis = async () => {
-        if (!keywords.trim()) return;
+        if (!isDemoMode && !customLlmConfig && typeof window !== "undefined") {
+            window.location.href = "/checkout?intent=subscribe&source=analyze-form";
+            return;
+        }
+
+        if (!keywords.trim() || !researchQuestion.trim() || selectedSources.length === 0) return;
+
         setAppState("progress");
         setProgressLog([]);
         setError(null);
@@ -391,7 +539,9 @@ export default function AnalyzePage() {
 
         const formData = new FormData();
         formData.append("keywords", keywords);
+        formData.append("research_question", researchQuestion);
         formData.append("max_papers", String(maxPapers));
+        selectedSources.forEach((source) => formData.append("sources", source));
         if (uploadedFile) formData.append("research_file", uploadedFile);
 
         const controller = new AbortController();
@@ -402,20 +552,29 @@ export default function AnalyzePage() {
                 method: "POST",
                 body: formData,
                 signal: controller.signal,
+                headers: customLlmConfig
+                    ? {
+                        "x-llm-api-key": customLlmConfig.apiKey,
+                        "x-llm-base-url": customLlmConfig.baseUrl,
+                        "x-llm-model": customLlmConfig.model,
+                    }
+                    : undefined,
             });
 
             if (!response.ok) {
-                const err = await response.json().catch(() => ({ detail: "Unknown error" }));
-                throw new Error(err.detail || `HTTP ${response.status}`);
+                throw new Error(`HTTP ${response.status}`);
             }
 
-            const reader = response.body!.getReader();
+            const reader = response.body?.getReader();
             const decoder = new TextDecoder();
             let buffer = "";
+
+            if (!reader) throw new Error("The response stream was not available.");
 
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
+
                 buffer += decoder.decode(value, { stream: true });
                 const lines = buffer.split("\n");
                 buffer = lines.pop() ?? "";
@@ -429,24 +588,19 @@ export default function AnalyzePage() {
                         } else if (event.type === "complete" && event.results) {
                             setResults(event.results);
                             setAppState("results");
-                            const isExhausted = event.results.failed_analyses?.some((p: any) =>
-                                p.error?.includes("402") ||
-                                p.error?.includes("429") ||
-                                p.error?.toLowerCase().includes("exhausted") ||
-                                p.error?.toLowerCase().includes("insufficient balance")
-                            );
-                            if (isExhausted) setIsApiExhausted(true);
+                            const exhausted = event.results.failed_analyses?.some((paper: Paper) => isQuotaErrorMessage(paper.error));
+                            if (exhausted) setIsApiExhausted(true);
                         } else if (event.type === "error") {
                             setError(event.message ?? "Unknown error");
-                            if (
-                                event.message?.includes("402") ||
-                                event.message?.includes("429") ||
-                                event.message?.toLowerCase().includes("exhausted")
-                            ) {
-                                setIsApiExhausted(true);
+                            if (isQuotaErrorMessage(event.message)) setIsApiExhausted(true);
+                            if (customLlmConfig && isQuotaErrorMessage(event.message) && typeof window !== "undefined") {
+                                window.localStorage.removeItem(BYOK_STORAGE_KEY);
+                                setCustomLlmConfig(null);
                             }
                         }
-                    } catch { /* ignore malformed lines */ }
+                    } catch {
+                        continue;
+                    }
                 }
             }
         } catch (err: unknown) {
@@ -464,316 +618,547 @@ export default function AnalyzePage() {
         setError(null);
         setSearch("");
         setFilter("all");
+        setSourceFilter("all");
+        setKeywords("");
+        setResearchQuestion("");
+        setUploadedFile(null);
+        setSelectedSources(["arxiv", "openalex"]);
         setIsApiExhausted(false);
     };
 
-    const allPapers = results
-        ? [
+    const allPapers = useMemo(() => {
+        if (!results) return [];
+        return [
             ...results.high_relevance_papers,
             ...results.medium_relevance_papers,
             ...results.low_relevance_papers,
             ...results.failed_analyses,
-        ]
-        : [];
+        ];
+    }, [results]);
 
-    const filteredPapers = allPapers.filter((p) => {
-        const matchesFilter =
-            filter === "all" ||
-            (filter === "high" && p.relevance_score >= 70) ||
-            (filter === "medium" && p.relevance_score >= 40 && p.relevance_score < 70) ||
-            (filter === "low" && p.relevance_score < 40);
-        const matchesSearch =
-            !search ||
-            p.title?.toLowerCase().includes(search.toLowerCase()) ||
-            p.key_concepts?.some((c) => c.toLowerCase().includes(search.toLowerCase())) ||
-            p.relevance_explanation?.toLowerCase().includes(search.toLowerCase());
-        return matchesFilter && matchesSearch;
-    });
+    const filteredPapers = useMemo(() => {
+        return allPapers.filter((paper) => {
+            const matchesFilter =
+                filter === "all" ||
+                (filter === "high" && paper.relevance_to_question >= 70) ||
+                (filter === "medium" && paper.relevance_to_question >= 40 && paper.relevance_to_question < 70) ||
+                (filter === "low" && paper.relevance_to_question < 40);
+            const matchesSource = sourceFilter === "all" || paper.source === sourceFilter;
+            const q = search.toLowerCase();
+            const matchesSearch =
+                !q ||
+                paper.title.toLowerCase().includes(q) ||
+                paper.answer_snippet.toLowerCase().includes(q) ||
+                paper.method_summary.toLowerCase().includes(q) ||
+                paper.key_entities.representation_used.toLowerCase().includes(q) ||
+                paper.key_entities.model_type.toLowerCase().includes(q);
 
-    const downloadJSON = () => {
-        if (!results) return;
-        const blob = new Blob([JSON.stringify(results, null, 2)], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `archimedes_${new Date().toISOString().slice(0, 10)}.json`;
-        a.click();
-        URL.revokeObjectURL(url);
+            return matchesFilter && matchesSource && matchesSearch;
+        });
+    }, [allPapers, filter, search, sourceFilter]);
+
+    const downloadAnalysisPdf = () => {
+        if (!results || typeof window === "undefined") return;
+
+        const printablePapers = [
+            ...results.high_relevance_papers,
+            ...results.medium_relevance_papers,
+            ...results.low_relevance_papers,
+        ];
+
+        const paperSections = printablePapers.length
+            ? printablePapers
+                .map((paper, index) => `
+                    <section class="paper">
+                        <div class="paper-meta">
+                            <span>#${index + 1}</span>
+                            <span>${escapeHtml(paper.source === "openalex" ? "OpenAlex" : "arXiv")}</span>
+                            <span>Score ${paper.relevance_to_question}/100</span>
+                        </div>
+                        <h3>${escapeHtml(paper.title || paper.paper_id)}</h3>
+                        <p><strong>Authors:</strong> ${escapeHtml(paper.authors.join(", ") || "Unknown")}</p>
+                        <p><strong>Published:</strong> ${escapeHtml(formatDateLabel(paper.published))}</p>
+                        <p><strong>Method summary:</strong> ${escapeHtml(humanize(paper.method_summary))}</p>
+                        <p><strong>Evidence:</strong> ${escapeHtml(humanize(paper.evidence))}</p>
+                        <p><strong>Limitations:</strong> ${escapeHtml(humanize(paper.limitations))}</p>
+                    </section>
+                `)
+                .join("")
+            : `<p class="muted">No relevant papers were available to include in the export.</p>`;
+
+        const keyRepresentations = results.answer.key_representations.length
+            ? `<ul>${results.answer.key_representations
+                .map(
+                    (item) =>
+                        `<li><strong>${escapeHtml(humanize(item.name))}</strong> - ${escapeHtml(item.description)} (${item.paper_count} paper${item.paper_count === 1 ? "" : "s"})</li>`
+                )
+                .join("")}</ul>`
+            : `<p class="muted">No stable key representations were extracted.</p>`;
+
+        const summaryInsights = results.summary_insights.length
+            ? `<ul>${results.summary_insights.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
+            : `<p class="muted">No summary insights available.</p>`;
+
+        const printWindow = window.open("", "_blank", "noopener,noreferrer,width=980,height=1200");
+        if (!printWindow) return;
+
+        const html = `
+            <!doctype html>
+            <html>
+                <head>
+                    <meta charset="utf-8" />
+                    <title>Archimedes Analysis Report</title>
+                    <style>
+                        body {
+                            font-family: Georgia, "Times New Roman", serif;
+                            color: #111827;
+                            margin: 0;
+                            background: #f8fafc;
+                        }
+                        .page {
+                            max-width: 860px;
+                            margin: 0 auto;
+                            background: white;
+                            padding: 48px;
+                        }
+                        h1, h2, h3 {
+                            margin: 0 0 12px;
+                            line-height: 1.2;
+                        }
+                        h1 { font-size: 30px; }
+                        h2 { font-size: 20px; margin-top: 32px; border-top: 1px solid #e5e7eb; padding-top: 24px; }
+                        h3 { font-size: 16px; margin-top: 18px; }
+                        p, li {
+                            font-size: 14px;
+                            line-height: 1.7;
+                            margin: 0 0 10px;
+                        }
+                        ul {
+                            margin: 0;
+                            padding-left: 20px;
+                        }
+                        .meta {
+                            display: grid;
+                            grid-template-columns: repeat(2, minmax(0, 1fr));
+                            gap: 12px;
+                            margin: 20px 0 28px;
+                            padding: 16px;
+                            background: #f8fafc;
+                            border: 1px solid #e5e7eb;
+                        }
+                        .meta-item {
+                            font-size: 12px;
+                            color: #475569;
+                            text-transform: uppercase;
+                            letter-spacing: 0.08em;
+                        }
+                        .meta-item strong {
+                            display: block;
+                            color: #0f172a;
+                            font-size: 18px;
+                            letter-spacing: normal;
+                            text-transform: none;
+                            margin-top: 4px;
+                        }
+                        .paper {
+                            break-inside: avoid;
+                            border: 1px solid #e5e7eb;
+                            padding: 16px 18px;
+                            margin-bottom: 14px;
+                            border-radius: 10px;
+                        }
+                        .paper-meta {
+                            display: flex;
+                            gap: 12px;
+                            flex-wrap: wrap;
+                            color: #64748b;
+                            font-size: 12px;
+                            text-transform: uppercase;
+                            letter-spacing: 0.08em;
+                            margin-bottom: 10px;
+                        }
+                        .muted {
+                            color: #64748b;
+                        }
+                        @media print {
+                            body {
+                                background: white;
+                            }
+                            .page {
+                                max-width: none;
+                                padding: 0;
+                            }
+                        }
+                    </style>
+                </head>
+                <body>
+                    <main class="page">
+                        <h1>Archimedes Analysis Report</h1>
+                        <p>${escapeHtml(results.research_question)}</p>
+                        <div class="meta">
+                            <div class="meta-item">Analysis date<strong>${escapeHtml(formatDateLabel(results.analysis_date))}</strong></div>
+                            <div class="meta-item">Keywords<strong>${escapeHtml(results.search_keywords.join(", "))}</strong></div>
+                            <div class="meta-item">Relevant papers<strong>${results.relevant_papers}</strong></div>
+                            <div class="meta-item">Confidence<strong>${results.answer.confidence.toFixed(2)}</strong></div>
+                        </div>
+
+                        <h2>Direct Answer</h2>
+                        <p>${escapeHtml(results.answer.direct_answer)}</p>
+
+                        <h2>Methodological Patterns</h2>
+                        <p>${escapeHtml(results.answer.methodological_patterns || "No clear methodological pattern emerged.")}</p>
+
+                        <h2>Technical Breakdown</h2>
+                        <p>${escapeHtml(results.answer.technical_breakdown || "No detailed technical breakdown was available.")}</p>
+
+                        <h2>Emerging Trends</h2>
+                        <p>${escapeHtml(results.answer.emerging_trends || "No strong emerging trend was extracted.")}</p>
+
+                        <h2>Research Gaps</h2>
+                        <p>${escapeHtml(results.answer.research_gaps || "No strong research gaps were extracted.")}</p>
+
+                        <h2>Key Representations</h2>
+                        ${keyRepresentations}
+
+                        <h2>Run Insights</h2>
+                        ${summaryInsights}
+
+                        <h2>Paper-Level Evidence</h2>
+                        ${paperSections}
+                    </main>
+                </body>
+            </html>
+        `;
+
+        printWindow.document.open();
+        printWindow.document.write(html);
+        printWindow.document.close();
+        printWindow.focus();
+        printWindow.onload = () => {
+            printWindow.print();
+        };
     };
 
     return (
         <div className="min-h-screen bg-[#0a0a0b] text-zinc-100">
-            {/* Top Bar */}
-            <header className="border-b border-zinc-800/60 sticky top-0 z-50 bg-[#0a0a0b]/90 backdrop-blur-sm">
-                <div className="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
+            <header className="sticky top-0 z-50 border-b border-zinc-800/60 bg-[#0a0a0b]/90 backdrop-blur-sm">
+                <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4">
                     <div className="flex items-center gap-4">
-                        <Link href="/" className="flex items-center gap-1.5 text-zinc-500 hover:text-zinc-300 transition-colors text-sm">
-                            <ArrowLeft className="w-4 h-4" />
+                        <Link href="/" className="flex items-center gap-1.5 text-sm text-zinc-500 transition-colors hover:text-zinc-300">
+                            <ArrowLeft className="h-4 w-4" />
                             Home
                         </Link>
                         <span className="text-zinc-700">|</span>
                         <span className="font-semibold tracking-tight">
-                            Archimedes <span className="text-zinc-500 font-mono text-xs">AI</span>
+                            Archimedes <span className="font-mono text-xs text-zinc-500">v2</span>
                         </span>
                     </div>
                     {appState !== "form" && (
                         <button
                             onClick={reset}
-                            className="flex items-center gap-1.5 text-zinc-500 hover:text-zinc-300 transition-colors text-sm"
+                            className="flex items-center gap-1.5 text-sm text-zinc-500 transition-colors hover:text-zinc-300"
                         >
-                            <RotateCcw className="w-3.5 h-3.5" />
+                            <RotateCcw className="h-3.5 w-3.5" />
                             New Analysis
                         </button>
                     )}
                 </div>
             </header>
 
-            <main className="max-w-6xl mx-auto px-4 py-10">
-
-                {/* ── FORM ─────────────────────────────────────────────────────── */}
+            <main className="mx-auto max-w-7xl px-4 py-10">
                 {appState === "form" && (
-                    <div className="max-w-2xl mx-auto">
-                        <div className="mb-10 text-center">
-                            <div className="inline-flex items-center gap-2 text-xs font-mono text-emerald-500 mb-4 border border-emerald-500/20 px-3 py-1.5 rounded-full bg-emerald-500/5">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                                AI-powered arXiv research assistant
-                            </div>
-                            <h1 className="text-4xl font-bold tracking-tight mb-3">Start your analysis</h1>
-                            <p className="text-zinc-500 text-lg">
-                                Enter keywords. Upload your research paper (optional). Let Archimedes do the rest.
-                            </p>
-                        </div>
-
-                        <div className="space-y-5 bg-zinc-900/50 border border-zinc-800 rounded-2xl p-6 shadow-2xl">
-                            {/* Keywords */}
-                            <div>
-                                <label className="block text-sm font-medium text-zinc-300 mb-2">
-                                    Research Keywords <span className="text-red-400">*</span>
-                                </label>
-                                <textarea
-                                    value={keywords}
-                                    onChange={(e) => setKeywords(e.target.value)}
-                                    placeholder="talking face, lip sync, diffusion models"
-                                    rows={3}
-                                    className="w-full bg-zinc-800/60 border border-zinc-700 rounded-lg px-4 py-3 text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-emerald-500/60 focus:ring-1 focus:ring-emerald-500/20 resize-none transition-colors font-mono text-sm"
-                                />
-                                <p className="text-xs text-zinc-600 mt-1.5">Separate multiple keywords with commas</p>
-                            </div>
-
-                            {/* File upload */}
-                            <div>
-                                <label className="block text-sm font-medium text-zinc-300 mb-2">
-                                    Your Research Paper{" "}
-                                    <span className="text-zinc-600 font-normal">(optional — for relevance scoring against your work)</span>
-                                </label>
-                                {uploadedFile ? (
-                                    <div className="flex items-center gap-3 px-4 py-3 bg-emerald-500/10 border border-emerald-500/30 rounded-lg">
-                                        <Upload className="w-4 h-4 text-emerald-500 shrink-0" />
-                                        <span className="text-sm text-emerald-300 flex-1 truncate">{uploadedFile.name}</span>
-                                        <button onClick={() => setUploadedFile(null)} className="text-zinc-500 hover:text-zinc-300 transition-colors">
-                                            <X className="w-4 h-4" />
-                                        </button>
-                                    </div>
-                                ) : (
-                                    <div
-                                        onDrop={handleDrop}
-                                        onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-                                        onDragLeave={() => setIsDragging(false)}
-                                        onClick={() => fileInputRef.current?.click()}
-                                        className={`border-2 border-dashed rounded-lg px-4 py-8 text-center cursor-pointer transition-colors ${isDragging ? "border-emerald-500/60 bg-emerald-500/5" : "border-zinc-700 hover:border-zinc-600"
-                                            }`}
-                                    >
-                                        <Upload className="w-6 h-6 text-zinc-600 mx-auto mb-2" />
-                                        <p className="text-sm text-zinc-500">
-                                            Drop your paper here, or{" "}
-                                            <span className="text-zinc-300 underline underline-offset-2">browse</span>
-                                        </p>
-                                        <p className="text-xs text-zinc-700 mt-1">TXT and MD files work best — PDF/DOCX use keyword-only scoring</p>
-                                    </div>
-                                )}
-                                <input
-                                    ref={fileInputRef}
-                                    type="file"
-                                    accept=".pdf,.docx,.txt,.md"
-                                    className="hidden"
-                                    onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
-                                />
-                            </div>
-
-                            {/* Slider */}
-                            <div>
-                                <label className="block text-sm font-medium text-zinc-300 mb-2">
-                                    Max Papers to Analyze:{" "}
-                                    <span className="font-mono text-emerald-400">{maxPapers}</span>
-                                </label>
-                                <input
-                                    type="range" min={5} max={50} step={5} value={maxPapers}
-                                    onChange={(e) => setMaxPapers(Number(e.target.value))}
-                                    className="w-full accent-emerald-500 cursor-pointer"
-                                />
-                                <div className="flex justify-between text-xs text-zinc-700 mt-1 font-mono">
-                                    <span>5</span><span>50</span>
+                    <div className="mx-auto max-w-3xl">
+                        <div className="relative">
+                            <div className={`mb-10 text-center ${isDemoMode || customLlmConfig ? "" : "blur-[2px]"}`}>
+                                <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-emerald-500/20 bg-emerald-500/5 px-3 py-1.5 text-xs font-mono text-emerald-500">
+                                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                                    {isDemoMode ? "Demo access enabled" : customLlmConfig ? "Custom API key verified" : "Query-aware multi-paper reasoning"}
                                 </div>
+                                <h1 className="mb-3 text-4xl font-bold tracking-tight">Ask a research question</h1>
+                                <p className="text-lg text-zinc-500">
+                                    {isDemoMode
+                                        ? "You are viewing the unlocked demo flow for Archimedes, including the full research analysis experience."
+                                        : customLlmConfig
+                                            ? `Unlocked with your own provider: ${customLlmConfig.model} via ${customLlmConfig.baseUrl}.${isCheckingCustomKey ? " Rechecking key status..." : ""}`
+                                        : "Archimedes now answers questions using structured evidence across papers instead of generic paper summaries."}
+                                </p>
                             </div>
 
-                            <button
-                                onClick={startAnalysis}
-                                disabled={!keywords.trim()}
-                                className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-lg px-6 py-3.5 transition-colors flex items-center justify-center gap-2"
-                            >
-                                <Search className="w-4 h-4" />
-                                Run Analysis
-                            </button>
+                            <div className={`${isDemoMode || customLlmConfig ? "" : "pointer-events-none blur-[3px] select-none"} space-y-5 rounded-3xl border border-zinc-800 bg-zinc-900/50 p-6 shadow-2xl`}>
+                                <div>
+                                    <label className="mb-2 block text-sm font-medium text-zinc-300">
+                                        Keywords <span className="text-red-400">*</span>
+                                    </label>
+                                    <textarea
+                                        value={keywords}
+                                        onChange={(event) => setKeywords(event.target.value)}
+                                        placeholder="talking face, audio-driven motion, facial animation"
+                                        rows={3}
+                                        className="w-full resize-none rounded-lg border border-zinc-700 bg-zinc-800/60 px-4 py-3 font-mono text-sm text-zinc-100 placeholder-zinc-600 transition-colors focus:border-emerald-500/60 focus:outline-none focus:ring-1 focus:ring-emerald-500/20"
+                                    />
+                                    <p className="mt-1.5 text-xs text-zinc-600">Separate multiple keywords with commas.</p>
+                                </div>
+
+                                <div>
+                                    <label className="mb-2 block text-sm font-medium text-zinc-300">
+                                        Research Question <span className="text-red-400">*</span>
+                                    </label>
+                                    <textarea
+                                        value={researchQuestion}
+                                        onChange={(event) => setResearchQuestion(event.target.value)}
+                                        placeholder="What representations are used to convert audio into motion?"
+                                        rows={4}
+                                        className="w-full resize-none rounded-lg border border-zinc-700 bg-zinc-800/60 px-4 py-3 text-sm text-zinc-100 placeholder-zinc-600 transition-colors focus:border-emerald-500/60 focus:outline-none focus:ring-1 focus:ring-emerald-500/20"
+                                    />
+                                    <p className="mt-1.5 text-xs text-zinc-600">This question drives extraction, filtering, aggregation, and final answering.</p>
+                                </div>
+
+                                <div>
+                                    <label className="mb-2 block text-sm font-medium text-zinc-300">
+                                        Paper Sources <span className="text-red-400">*</span>
+                                    </label>
+                                    <div className="flex flex-wrap gap-2">
+                                        {(["arxiv", "openalex"] as SearchSource[]).map((source) => {
+                                            const active = selectedSources.includes(source);
+                                            return (
+                                                <button
+                                                    key={source}
+                                                    type="button"
+                                                    onClick={() => toggleSearchSource(source)}
+                                                    className={`rounded-lg border px-4 py-2.5 text-sm font-mono uppercase tracking-[0.16em] transition-colors ${
+                                                        active
+                                                            ? source === "openalex"
+                                                                ? "border-blue-700/60 bg-blue-950/30 text-blue-200"
+                                                                : "border-zinc-600 bg-zinc-800 text-zinc-100"
+                                                            : "border-zinc-800 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300"
+                                                    }`}
+                                                >
+                                                    {source === "arxiv" ? "arXiv" : "OpenAlex"}
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <label className="mb-2 block text-sm font-medium text-zinc-300">
+                                        Optional Research Context File
+                                    </label>
+                                    {uploadedFile ? (
+                                        <div className="flex items-center gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3">
+                                            <Upload className="h-4 w-4 shrink-0 text-emerald-500" />
+                                            <span className="flex-1 truncate text-sm text-emerald-300">{uploadedFile.name}</span>
+                                            <button onClick={() => setUploadedFile(null)} className="text-zinc-500 transition-colors hover:text-zinc-300">
+                                                <X className="h-4 w-4" />
+                                            </button>
+                                        </div>
+                                    ) : (
+                                        <div
+                                            onDrop={(event) => {
+                                                event.preventDefault();
+                                                setIsDragging(false);
+                                                handleFileChange(event.dataTransfer.files[0] ?? null);
+                                            }}
+                                            onDragOver={(event) => {
+                                                event.preventDefault();
+                                                setIsDragging(true);
+                                            }}
+                                            onDragLeave={() => setIsDragging(false)}
+                                            onClick={() => fileInputRef.current?.click()}
+                                            className={`cursor-pointer rounded-lg border-2 border-dashed px-4 py-8 text-center transition-colors ${
+                                                isDragging ? "border-emerald-500/60 bg-emerald-500/5" : "border-zinc-700 hover:border-zinc-600"
+                                            }`}
+                                        >
+                                            <Upload className="mx-auto mb-2 h-6 w-6 text-zinc-600" />
+                                            <p className="text-sm text-zinc-500">
+                                                Drop your file here, or <span className="text-zinc-300 underline underline-offset-2">browse</span>
+                                            </p>
+                                            <p className="mt-1 text-xs text-zinc-700">TXT and MD provide the strongest context. PDF and DOCX are accepted as metadata hints.</p>
+                                        </div>
+                                    )}
+                                    <input
+                                        ref={fileInputRef}
+                                        type="file"
+                                        accept=".pdf,.docx,.txt,.md"
+                                        className="hidden"
+                                        onChange={(event) => handleFileChange(event.target.files?.[0] ?? null)}
+                                    />
+                                </div>
+
+                                <div>
+                                    <label className="mb-2 block text-sm font-medium text-zinc-300">
+                                        Max Papers to Analyze: <span className="font-mono text-emerald-400">{maxPapers}</span>
+                                    </label>
+                                    <input
+                                        type="range"
+                                        min={5}
+                                        max={50}
+                                        step={5}
+                                        value={maxPapers}
+                                        onChange={(event) => setMaxPapers(Number(event.target.value))}
+                                        className="w-full cursor-pointer accent-emerald-500"
+                                    />
+                                </div>
+
+                                <button
+                                    onClick={startAnalysis}
+                                    disabled={!keywords.trim() || !researchQuestion.trim() || selectedSources.length === 0}
+                                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-6 py-3.5 font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
+                                >
+                                    <Search className="h-4 w-4" />
+                                    Run Query-aware Analysis
+                                </button>
+                            </div>
+
+                            {!isDemoMode && !customLlmConfig && <AnalyzeGate />}
                         </div>
                     </div>
                 )}
 
-                {/* ── PROGRESS ─────────────────────────────────────────────────── */}
                 {appState === "progress" && (
-                    <div className="max-w-2xl mx-auto">
+                    <div className="mx-auto max-w-3xl">
                         <div className="mb-6 text-center">
-                            <h2 className="text-2xl font-bold mb-2">Analyzing papers…</h2>
-                            <p className="text-zinc-500 text-sm font-mono">Keywords: {keywords}</p>
+                            <h2 className="mb-2 text-2xl font-bold">Running query-aware pipeline...</h2>
+                            <p className="text-sm text-zinc-500">{researchQuestion}</p>
+                            <p className="mt-3 text-sm font-medium text-amber-300">
+                                We are doing months of work in a few minutes, so sit tight.
+                            </p>
                         </div>
 
-                        <div className="bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden shadow-2xl">
-                            <div className="flex items-center gap-2 px-4 py-3 border-b border-zinc-800 bg-zinc-900/80">
+                        <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl">
+                            <div className="flex items-center gap-2 border-b border-zinc-800 bg-zinc-900/80 px-4 py-3">
                                 <div className="flex gap-1.5">
-                                    {["", "", ""].map((_, i) => <span key={i} className="w-3 h-3 rounded-full bg-zinc-700" />)}
+                                    {["a", "b", "c"].map((item) => <span key={item} className="h-3 w-3 rounded-full bg-zinc-700" />)}
                                 </div>
-                                <span className="text-xs font-mono text-zinc-500 ml-2">archimedes — analysis.log</span>
-                                <div className="ml-auto flex items-center gap-2 text-xs font-mono text-emerald-500">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                                    running
-                                </div>
+                                <span className="ml-2 text-xs font-mono text-zinc-500">archimedes-v2.log</span>
                             </div>
 
-                            <div className="p-5 font-mono text-sm min-h-[320px] max-h-[480px] overflow-y-auto">
-                                {progressLog.map((msg, i) => (
-                                    <div key={i} className="flex gap-3 leading-relaxed mb-1">
-                                        <span className="text-emerald-600 shrink-0 select-none">→</span>
+                            <div className="min-h-[320px] max-h-[480px] overflow-y-auto p-5 font-mono text-sm">
+                                {progressLog.map((msg, index) => (
+                                    <div key={index} className="mb-1 flex gap-3 leading-relaxed">
+                                        <span className="shrink-0 text-emerald-600">→</span>
                                         <span className="text-emerald-300">{msg}</span>
                                     </div>
                                 ))}
                                 {!error && (
-                                    <div className="flex gap-3 leading-relaxed mt-1 opacity-60">
-                                        <span className="text-emerald-600 shrink-0 select-none">→</span>
-                                        <span className="text-zinc-500 animate-pulse">▌</span>
+                                    <div className="mt-1 flex gap-3 opacity-60">
+                                        <span className="shrink-0 text-emerald-600">→</span>
+                                        <span className="animate-pulse text-zinc-500">▌</span>
                                     </div>
                                 )}
                                 {error && (
-                                    <div className="mt-3 p-3 bg-red-950/40 border border-red-800/40 rounded text-red-400 text-sm">
-                                        ✗ Error: {error}
+                                    <div className="mt-4 rounded border border-red-800/40 bg-red-950/30 p-3 text-sm text-red-400">
+                                        {error}
                                     </div>
                                 )}
                                 <div ref={logEndRef} />
                             </div>
                         </div>
-
-                        {error && (
-                            <div className="mt-4 text-center">
-                                <button onClick={reset} className="text-sm text-zinc-400 hover:text-zinc-200 underline underline-offset-4 transition-colors">
-                                    ← Start over
-                                </button>
-                            </div>
-                        )}
                     </div>
                 )}
 
-                {/* ── RESULTS ──────────────────────────────────────────────────── */}
                 {appState === "results" && results && (
                     <div>
-                        {/* Header */}
-                        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 mb-8">
+                        <div className="mb-8 flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
                             <div>
-                                <h2 className="text-3xl font-bold mb-1">Analysis Complete</h2>
-                                <p className="text-zinc-500 font-mono text-sm">{results.search_keywords.join(", ")}</p>
+                                <h2 className="mb-2 text-3xl font-bold">Analysis Complete</h2>
+                                <p className="max-w-4xl text-[15px] leading-7 text-zinc-300">{results.research_question}</p>
+                                <p className="mt-2 text-sm font-mono text-zinc-500">{results.search_keywords.join(", ")}</p>
                                 {results.current_research_file && (
-                                    <p className="text-zinc-600 text-xs mt-1 font-mono">
-                                        Context: {results.current_research_file}
-                                    </p>
+                                    <p className="mt-1 text-xs font-mono text-zinc-600">Context: {results.current_research_file}</p>
                                 )}
                             </div>
-                            <button
-                                onClick={downloadJSON}
-                                className="flex items-center gap-2 px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300 rounded-lg text-sm transition-colors shrink-0"
-                            >
-                                <Download className="w-4 h-4" />
-                                Export JSON
-                            </button>
-                        </div>
-
-                        {/* Stats grid */}
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-                            {[
-                                { label: "Total Papers", value: results.total_papers, color: "text-zinc-100" },
-                                { label: "High Relevance", value: results.high_relevance_papers.length, color: "text-emerald-400" },
-                                { label: "Medium Relevance", value: results.medium_relevance_papers.length, color: "text-amber-400" },
-                                { label: "Low / Failed", value: results.low_relevance_papers.length + results.failed_analyses.length, color: "text-zinc-500" },
-                            ].map((s) => (
-                                <div key={s.label} className="bg-zinc-900/60 border border-zinc-800 rounded-xl p-4">
-                                    <div className={`text-3xl font-bold font-mono mb-1 ${s.color}`}>{s.value}</div>
-                                    <div className="text-xs text-zinc-600 uppercase tracking-wide">{s.label}</div>
+                            <div className="space-y-3 md:w-[340px]">
+                                <button
+                                    onClick={downloadAnalysisPdf}
+                                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/15"
+                                >
+                                    <Download className="h-4 w-4" />
+                                    Download Analysis PDF
+                                </button>
+                                <div className="grid grid-cols-2 gap-3">
+                                    {[
+                                    { label: "Retrieved", value: results.total_papers, tone: "text-zinc-100" },
+                                    { label: "Relevant", value: results.relevant_papers, tone: "text-emerald-400" },
+                                    { label: "Failed", value: results.failed_analyses.length, tone: "text-amber-400" },
+                                    { label: "Confidence", value: results.answer.confidence.toFixed(2), tone: "text-blue-300" },
+                                    ].map((item) => (
+                                        <div key={item.label} className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+                                            <div className={`mb-1 text-2xl font-bold font-mono ${item.tone}`}>{item.value}</div>
+                                            <div className="text-xs uppercase tracking-wide text-zinc-600">{item.label}</div>
+                                        </div>
+                                    ))}
                                 </div>
-                            ))}
+                            </div>
                         </div>
 
-                        {/* Insights */}
-                        {results.summary_insights.length > 0 && (
-                            <div className="bg-zinc-900/40 border border-zinc-800 rounded-xl p-4 mb-6 space-y-1.5">
-                                {results.summary_insights.map((insight, i) => (
-                                    <p key={i} className="text-sm text-zinc-400 flex items-start gap-2">
-                                        <span className="text-emerald-500 shrink-0">•</span>
-                                        {insight}
-                                    </p>
-                                ))}
+                        <DirectAnswerPanel answer={results.answer} />
+                        <AggregationPanel aggregation={results.aggregation} insights={results.summary_insights} />
+
+                        <div className="mb-5 mt-10 space-y-3">
+                            <div>
+                                <h3 className="text-xl font-semibold text-zinc-100">Paper-level evidence</h3>
+                                <p className="mt-1 text-sm text-zinc-500">
+                                    Search and filter the extracted evidence that fed the final answer.
+                                </p>
                             </div>
-                        )}
 
-                        {/* Final Suggestions */}
-                        {results.final_suggestions && (
-                            <FinalSuggestionsPanel data={results.final_suggestions} />
-                        )}
-
-                        {/* Search + Filter */}
-                        <div className="flex flex-col sm:flex-row gap-3 mt-10 mb-5">
-                            <div className="relative flex-1">
-                                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-600" />
+                            <div className="relative">
+                                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-600" />
                                 <input
                                     type="text"
                                     value={search}
-                                    onChange={(e) => setSearch(e.target.value)}
-                                    placeholder="Search by title, concept, or relevance explanation…"
-                                    className="w-full bg-zinc-900 border border-zinc-800 rounded-lg pl-9 pr-4 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-600 transition-colors"
+                                    onChange={(event) => setSearch(event.target.value)}
+                                    placeholder="Search by title, representation, model type, or evidence..."
+                                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-2.5 pl-9 pr-4 text-sm text-zinc-100 placeholder-zinc-600 transition-colors focus:border-zinc-600 focus:outline-none"
                                 />
                             </div>
-                            <div className="flex gap-2 shrink-0">
-                                {(["all", "high", "medium", "low"] as FilterLevel[]).map((lvl) => (
-                                    <button
-                                        key={lvl}
-                                        onClick={() => setFilter(lvl)}
-                                        className={`px-3 py-2 rounded-lg text-xs font-mono transition-colors capitalize border ${filter === lvl
-                                            ? "bg-zinc-700 border-zinc-600 text-zinc-100"
-                                            : "border-zinc-800 text-zinc-600 hover:text-zinc-400 hover:border-zinc-700"
+
+                            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                                <div className="flex flex-wrap gap-2">
+                                    {(["all", "high", "medium", "low"] as FilterLevel[]).map((level) => (
+                                        <button
+                                            key={level}
+                                            onClick={() => setFilter(level)}
+                                            className={`rounded-lg border px-3 py-2 text-xs font-mono capitalize transition-colors ${
+                                                filter === level
+                                                    ? "border-zinc-600 bg-zinc-700 text-zinc-100"
+                                                    : "border-zinc-800 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300"
                                             }`}
-                                    >
-                                        {lvl}
-                                    </button>
-                                ))}
+                                        >
+                                            {level}
+                                        </button>
+                                    ))}
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                    {(["all", "arxiv", "openalex"] as SourceFilter[]).map((source) => (
+                                        <button
+                                            key={source}
+                                            onClick={() => setSourceFilter(source)}
+                                            className={`rounded-lg border px-3 py-2 text-xs font-mono uppercase tracking-[0.18em] transition-colors ${
+                                                sourceFilter === source
+                                                    ? "border-blue-700/60 bg-blue-950/30 text-blue-200"
+                                                    : "border-zinc-800 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300"
+                                            }`}
+                                        >
+                                            {source === "all" ? "All Sources" : source}
+                                        </button>
+                                    ))}
+                                </div>
                             </div>
                         </div>
 
-                        <p className="text-xs text-zinc-600 font-mono mb-4">
+                        <p className="mb-4 text-xs font-mono text-zinc-600">
                             Showing {filteredPapers.length} of {allPapers.length} papers
                         </p>
 
-                        <div className="space-y-3">
-                            {filteredPapers.map((paper, i) => (
-                                <PaperCard key={paper.paper_id || i} paper={paper} />
+                        <div className="space-y-4">
+                            {filteredPapers.map((paper, index) => (
+                                <PaperCard key={`${paper.paper_id}-${index}`} paper={paper} />
                             ))}
                             {filteredPapers.length === 0 && (
-                                <div className="text-center py-12 text-zinc-600">
-                                    No papers match your filter/search.
+                                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 py-12 text-center text-zinc-500">
+                                    No papers match the current filter.
                                 </div>
                             )}
                         </div>
@@ -781,26 +1166,16 @@ export default function AnalyzePage() {
                 )}
             </main>
 
-            {/* API Exhausted Modal */}
             {isApiExhausted && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
-                    <div className="bg-zinc-900 border border-red-500/30 rounded-2xl p-6 max-w-sm w-full shadow-2xl relative">
-                        <button onClick={() => setIsApiExhausted(false)} className="absolute top-4 right-4 text-zinc-500 hover:text-zinc-300">
-                            <X className="w-5 h-5" />
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+                    <div className="relative w-full max-w-sm rounded-2xl border border-red-500/30 bg-zinc-900 p-6 shadow-2xl">
+                        <button onClick={() => setIsApiExhausted(false)} className="absolute right-4 top-4 text-zinc-500 hover:text-zinc-300">
+                            <X className="h-5 w-5" />
                         </button>
-                        <div className="w-12 h-12 rounded-full bg-red-500/10 flex items-center justify-center mb-4">
-                            <span className="text-red-500 text-xl font-bold">!</span>
-                        </div>
-                        <h3 className="text-xl font-bold mb-2 text-zinc-100">API Limit Exhausted</h3>
-                        <p className="text-zinc-400 text-sm leading-relaxed mb-6">
-                            It looks like the AI provider's API limit has been reached or there is insufficient balance. Please check your OpenRouter account or try again later.
+                        <h3 className="mb-2 text-xl font-bold text-zinc-100">API Limit Exhausted</h3>
+                        <p className="text-sm leading-relaxed text-zinc-400">
+                            OpenRouter appears to have hit a rate limit or quota issue during extraction or answer synthesis.
                         </p>
-                        <button
-                            onClick={() => setIsApiExhausted(false)}
-                            className="w-full bg-zinc-800 hover:bg-zinc-700 text-zinc-100 font-medium py-2.5 rounded-lg transition-colors"
-                        >
-                            Got it
-                        </button>
                     </div>
                 </div>
             )}
