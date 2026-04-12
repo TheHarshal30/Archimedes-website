@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { AnalyzeGate } from "@/components/paywall/analyze-gate";
@@ -430,7 +430,7 @@ function PaperCard({ paper }: { paper: Paper }) {
     );
 }
 
-export default function AnalyzePage() {
+function AnalyzePageInner() {
     const searchParams = useSearchParams();
     const isDemoMode = searchParams.get("demo") === "1";
     const [appState, setAppState] = useState<AppState>("form");
@@ -1180,5 +1180,25 @@ export default function AnalyzePage() {
                 </div>
             )}
         </div>
+    );
+}
+
+export default function AnalyzePage() {
+    return (
+        <Suspense
+            fallback={
+                <div className="min-h-screen bg-[#0a0a0b] px-4 py-16 text-zinc-100">
+                    <div className="mx-auto max-w-3xl rounded-3xl border border-zinc-800 bg-zinc-900/50 p-8 text-center shadow-2xl">
+                        <p className="text-sm font-mono uppercase tracking-[0.18em] text-zinc-500">Archimedes</p>
+                        <h1 className="mt-3 text-3xl font-semibold tracking-tight">Loading analysis workspace...</h1>
+                        <p className="mt-3 text-sm leading-7 text-zinc-400">
+                            Preparing the research interface and your access state.
+                        </p>
+                    </div>
+                </div>
+            }
+        >
+            <AnalyzePageInner />
+        </Suspense>
     );
 }
