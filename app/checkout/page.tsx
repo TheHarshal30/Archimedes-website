@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, Suspense, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { ArrowLeft, ArrowRight, IndianRupee, KeyRound, Mail, MessageSquareText, ShieldCheck } from "lucide-react";
@@ -12,7 +12,7 @@ function isIntent(value: string | null): value is CheckoutIntent {
   return value === "subscribe" || value === "feedback" || value === "byok";
 }
 
-export default function CheckoutPage() {
+function CheckoutPageInner() {
   const searchParams = useSearchParams();
   const requestedIntent = searchParams.get("intent");
   const initialIntent: CheckoutIntent = isIntent(requestedIntent) ? requestedIntent : "subscribe";
@@ -348,5 +348,25 @@ export default function CheckoutPage() {
         </div>
       </div>
     </main>
+  );
+}
+
+export default function CheckoutPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="min-h-screen bg-[radial-gradient(circle_at_top,rgba(34,197,94,0.12),transparent_28%),linear-gradient(180deg,#050506_0%,#09090b_100%)] px-4 py-16 text-zinc-100 md:px-6">
+          <div className="mx-auto max-w-3xl rounded-[2rem] border border-zinc-800 bg-zinc-950/80 p-8 text-center shadow-[0_30px_80px_rgba(0,0,0,0.35)]">
+            <p className="text-xs font-mono uppercase tracking-[0.18em] text-zinc-500">Archimedes Checkout</p>
+            <h1 className="mt-3 text-3xl font-semibold tracking-tight text-zinc-50">Loading checkout options...</h1>
+            <p className="mt-3 text-sm leading-7 text-zinc-400">
+              Preparing subscription, feedback, and API-key unlock paths.
+            </p>
+          </div>
+        </main>
+      }
+    >
+      <CheckoutPageInner />
+    </Suspense>
   );
 }
